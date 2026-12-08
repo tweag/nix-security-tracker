@@ -1,7 +1,10 @@
 from collections.abc import Callable
 from datetime import timedelta
+from io import StringIO
+from typing import Any
 
 import pytest
+from django.core.management import call_command
 from rest_framework.reverse import reverse
 from rest_framework.test import APIClient
 
@@ -14,6 +17,12 @@ from shared.models.linkage import (
 )
 from shared.models.nix_evaluation import NixDerivation, NixEvaluation
 from shared.models.package import Package
+
+
+def get_missing_cpes() -> Any:
+    # Evaluations get their snapshot when they complete.
+    call_command("backfill_branch_snapshots", stdout=StringIO())
+    return APIClient().get(reverse("missing-cpes"))
 
 
 @pytest.mark.django_db
@@ -40,7 +49,7 @@ def test_published_suggestion_lists_cpe(
         packages={drv: make_package(drv)},
         status=CVEDerivationClusterProposal.Status.PUBLISHED,
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.status_code == 200
     assert response.data["results"] == [
         {
@@ -94,7 +103,7 @@ def test_attributes_of_a_package_grouped(
         packages={foo: package, static_foo: package, python_foo: package},
         status=CVEDerivationClusterProposal.Status.PUBLISHED,
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == [
         {
             "package": "foo",
@@ -147,7 +156,7 @@ def test_only_validated_suggestions_list_cpes(
         status=status,
         rejection_reason=rejection_reason,
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert bool(response.data["results"]) == listed
 
 
@@ -184,7 +193,7 @@ def test_ignored_package_not_listed(
         package_attribute="bar",
         type=PackageOverlay.Type.IGNORED,
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == [
         {
             "package": "foo",
@@ -219,7 +228,7 @@ def test_all_cpes_of_a_cve_listed(
         packages={drv: make_package(drv)},
         status=CVEDerivationClusterProposal.Status.PUBLISHED,
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == [
         {
             "package": "foo",
@@ -261,7 +270,7 @@ def test_cpe_declared_in_latest_evaluation_not_listed(
         position="/tmp/eval/pkgs/by-name/fo/foo/package.nix:10",
         evaluation=make_evaluation(),
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == []
 
 
@@ -293,7 +302,7 @@ def test_cpe_dropped_from_latest_evaluation_listed(
         position="/tmp/eval/pkgs/by-name/fo/foo/package.nix:10",
         evaluation=make_evaluation(),
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == [
         {
             "package": "foo",
@@ -337,7 +346,7 @@ def test_cpe_differing_from_latest_evaluation_listed(
         position="/tmp/eval/pkgs/by-name/fo/foo/package.nix:10",
         evaluation=make_evaluation(),
     )
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == [
         {
             "package": "foo",
@@ -370,5 +379,5 @@ def test_attribute_removed_from_latest_evaluation_not_listed(
         status=CVEDerivationClusterProposal.Status.PUBLISHED,
     )
     make_evaluation()
-    response = APIClient().get(reverse("missing-cpes"))
+    response = get_missing_cpes()
     assert response.data["results"] == []
