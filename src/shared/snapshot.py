@@ -20,6 +20,7 @@ from shared.models.nix_evaluation import (
 )
 from shared.models.package import Package, PackageDerivation
 from shared.models.snapshot import BranchAttribute, BranchAttributeChange
+from shared.package_clustering import cluster_packages
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ class Outcome(StrEnum):
     SKIPPED_NOT_COMPLETED = "skipped_not_completed"
     # See `MAX_REMOVED_SHARE`
     SKIPPED_SHRUNK = "skipped_shrunk"
+    # Somebody else is clustering derivations of the evaluation, see `update_branch_snapshot()`.
+    SKIPPED_NOT_CLUSTERED = "skipped_not_clustered"
     # With an exception, which is logged.
     FAILED = "failed"
 
@@ -70,28 +73,31 @@ def update_branch_snapshot(
     """
     Make `evaluation` the snapshot of each branch it is on, or of `branches`.
 
+    This clusters the derivations of the evaluation into packages first.
+    A branch only moves to an evaluation whose derivations all have a package, which those who read `NixEvaluation.objects.current_per_branch()` rely on.
+
     Each branch is updated atomically, together with its `current_evaluation`.
     One that fails doesn't keep the others from being updated.
-    When this is called inside a transaction, as listeners are, the branches stay locked until that transaction ends.
     Doing it again changes nothing.
+    When this is called inside a transaction, as listeners are, the locks of clustering and of the branches stay until that transaction ends.
     """
     evaluation = NixEvaluation.objects.get(pk=evaluation.pk)
     if branches is None:
         branches = list(evaluation.on_branches.order_by("name"))
-    results = []
-    for branch in branches:
-        if evaluation.state != NixEvaluation.EvaluationState.COMPLETED:
-            result = BranchSnapshot(branch.pk, Outcome.SKIPPED_NOT_COMPLETED)
-        else:
+    if evaluation.state != NixEvaluation.EvaluationState.COMPLETED:
+        results = [
+            BranchSnapshot(branch.pk, Outcome.SKIPPED_NOT_COMPLETED)
+            for branch in branches
+        ]
+    else:
+        with connection.cursor() as cursor:
             try:
-                result = _update_branch(evaluation, branch.pk, allow_shrinking)
-            except Exception:
-                logger.exception(
-                    "Failed to take a snapshot of %s from evaluation %s",
-                    branch.pk,
-                    evaluation,
+                results = _update_branches(
+                    cursor, evaluation, branches, allow_shrinking
                 )
-                result = BranchSnapshot(branch.pk, Outcome.FAILED)
+            finally:
+                cursor.execute("DROP TABLE IF EXISTS snapshot_new")
+    for result in results:
         logger.info(
             "Snapshot of %s from evaluation %s: %s, %d attributes, changes: %s",
             result.branch,
@@ -100,8 +106,72 @@ def update_branch_snapshot(
             result.attributes,
             result.changes,
         )
+    return results
+
+
+def _update_branches(
+    cursor: CursorWrapper,
+    evaluation: NixEvaluation,
+    branches: list[NixpkgsBranch],
+    allow_shrinking: bool,
+) -> list[BranchSnapshot]:
+    derivations = NixDerivation.objects.filter(parent_evaluation=evaluation)
+
+    # Before clustering, which moves descriptions and homepages from the derivations to their packages.
+    attributes = None
+    # A branch only ever moves forward, so if none can move to this evaluation now, none will under its lock.
+    if any(_can_move(branch, evaluation) for branch in branches):
+        try:
+            with transaction.atomic():
+                attributes = _collect(cursor, evaluation)
+        except Exception:
+            # That's no reason not to cluster.
+            logger.exception(
+                "Failed to collect the attributes of evaluation %s", evaluation
+            )
+
+    # Before locking any branch, so that these locks are always taken in the same order.
+    clustering = cluster_packages(
+        derivations, update_packages=evaluation.is_on_tracking_branch
+    )
+    logger.info(
+        "Clustered %d derivations of evaluation %s: updated %d, created %d packages, updated %d, created %d attrpaths",
+        clustering.derivations_processed,
+        evaluation,
+        clustering.packages_updated,
+        clustering.packages_created,
+        clustering.attrpaths_updated,
+        clustering.attrpaths_created,
+    )
+    # Clustering leaves out derivations that somebody else is clustering, whose packages we can't see yet.
+    clustered = not derivations.filter(
+        metadata__isnull=False, package_link__isnull=True
+    ).exists()
+
+    results = []
+    for branch in branches:
+        try:
+            result = _update_branch(
+                cursor, evaluation, branch.pk, attributes, clustered, allow_shrinking
+            )
+        except Exception:
+            logger.exception(
+                "Failed to take a snapshot of %s from evaluation %s",
+                branch.pk,
+                evaluation,
+            )
+            result = BranchSnapshot(branch.pk, Outcome.FAILED)
         results.append(result)
     return results
+
+
+def _can_move(branch: NixpkgsBranch, evaluation: NixEvaluation) -> bool:
+    current = (
+        NixpkgsBranch.objects.select_related("current_evaluation")
+        .get(pk=branch.pk)
+        .current_evaluation
+    )
+    return current is None or is_newer(evaluation, current)
 
 
 def is_newer(evaluation: NixEvaluation, than: NixEvaluation) -> bool:
@@ -112,8 +182,17 @@ def is_newer(evaluation: NixEvaluation, than: NixEvaluation) -> bool:
 
 
 def _update_branch(
-    evaluation: NixEvaluation, branch_name: str, allow_shrinking: bool
+    cursor: CursorWrapper,
+    evaluation: NixEvaluation,
+    branch_name: str,
+    attributes: int | None,
+    clustered: bool,
+    allow_shrinking: bool,
 ) -> BranchSnapshot:
+    """
+    Make what `_collect()` gathered from `evaluation` the snapshot of the branch.
+    `attributes` is how many that is, or `None` if it failed.
+    """
     with transaction.atomic():
         # Serialise snapshots of a branch.
         # This lock doesn't block adding evaluations to the branch.
@@ -127,32 +206,36 @@ def _update_branch(
             return BranchSnapshot(branch_name, Outcome.ALREADY_CURRENT)
         if current is not None and not is_newer(evaluation, current):
             return BranchSnapshot(branch_name, Outcome.SKIPPED_OLDER)
-
-        with connection.cursor() as cursor:
-            attributes = _collect(cursor, evaluation)
-            present = BranchAttribute.objects.filter(
-                branch=branch_name, present=True
-            ).count()
-            removed = _count_removed(cursor, branch_name)
-            if removed > MAX_REMOVED_SHARE * present and not allow_shrinking:
-                logger.error(
-                    "Evaluation %s lacks %d of the %d attributes of %s, not taking a snapshot of it",
-                    evaluation,
-                    removed,
-                    present,
-                    branch_name,
-                )
-                return BranchSnapshot(
-                    branch_name, Outcome.SKIPPED_SHRUNK, attributes, removed
-                )
-            # There's nothing to compare the first snapshot with.
-            changes = (
-                _record_changes(cursor, branch_name, current, evaluation)
-                if current is not None
-                else {}
+        if attributes is None:
+            return BranchSnapshot(branch_name, Outcome.FAILED)
+        if not clustered:
+            return BranchSnapshot(
+                branch_name, Outcome.SKIPPED_NOT_CLUSTERED, attributes
             )
-            _upsert(cursor, branch_name, evaluation)
-            _mark_removed(cursor, branch_name)
+
+        present = BranchAttribute.objects.filter(
+            branch=branch_name, present=True
+        ).count()
+        removed = _count_removed(cursor, branch_name)
+        if removed > MAX_REMOVED_SHARE * present and not allow_shrinking:
+            logger.error(
+                "Evaluation %s lacks %d of the %d attributes of %s, not taking a snapshot of it",
+                evaluation,
+                removed,
+                present,
+                branch_name,
+            )
+            return BranchSnapshot(
+                branch_name, Outcome.SKIPPED_SHRUNK, attributes, removed
+            )
+        # There's nothing to compare the first snapshot with.
+        changes = (
+            _record_changes(cursor, branch_name, current, evaluation)
+            if current is not None
+            else {}
+        )
+        _upsert(cursor, branch_name, evaluation)
+        _mark_removed(cursor, branch_name)
 
         NixpkgsBranch.objects.filter(pk=branch_name).update(
             current_evaluation=evaluation
@@ -201,11 +284,11 @@ def _collect(cursor: CursorWrapper, evaluation: NixEvaluation) -> int:
     metadata = NixDerivationMeta._meta.db_table
     package_links = PackageDerivation._meta.db_table
     packages = Package._meta.db_table
-    # A transaction can take snapshots of several branches, and `ON COMMIT DROP` only happens at its end.
+    # Each branch is updated from this table in a transaction of its own, so `update_branch_snapshot()` drops it.
     cursor.execute("DROP TABLE IF EXISTS snapshot_new")
     cursor.execute(
         f"""
-        CREATE TEMPORARY TABLE snapshot_new ON COMMIT DROP AS
+        CREATE TEMPORARY TABLE snapshot_new AS
         WITH per_attribute AS (
             SELECT
                 attribute AS attrpath,

@@ -8,9 +8,8 @@ from django.utils import timezone
 from shared.cache_suggestions import cache_suggestion
 from shared.channels import RefreshSuggestion, UpdatedEvaluation
 from shared.listeners.automatic_linkage import refresh_suggestion_derivation_links
-from shared.models import NixDerivation, NixEvaluation
+from shared.models import NixEvaluation
 from shared.models.linkage import CVEDerivationClusterProposal
-from shared.package_clustering import cluster_packages
 from shared.snapshot import update_branch_snapshot
 
 logger = logging.getLogger(__name__)
@@ -27,23 +26,10 @@ def cluster_after_evaluation(old: NixEvaluation, new: NixEvaluation) -> None:
     if old.state == new.state or new.state in PENDING_STATES:
         return
     if new.state == NixEvaluation.EvaluationState.COMPLETED:
-        # Before clustering, which moves descriptions and homepages from the derivations to their packages.
-        try:
-            with transaction.atomic():
-                update_branch_snapshot(new)
-        except Exception:
-            # The next evaluation or deployment catches up, that's no reason not to cluster.
-            logger.exception("Failed to take branch snapshots of evaluation %s", new)
-        logger.info("Clustering derivations from evaluation %s", new)
-        result = cluster_packages(
-            NixDerivation.objects.filter(parent_evaluation_id=new.pk),
-            update_packages=new.is_on_tracking_branch,
-        )
         logger.info(
-            f"Done. Clustered {result.derivations_processed} derivations: "
-            f"updated {result.packages_updated}, created {result.packages_created} packages, "
-            f"updated {result.attrpaths_updated}, created {result.attrpaths_created} attrpaths."
+            "Clustering derivations and taking branch snapshots of evaluation %s", new
         )
+        update_branch_snapshot(new)
     # Do this even when the evaluation failed to refresh potential earlier succesful ones.
     transaction.on_commit(refresh_suggestions_if_queue_drained)
 

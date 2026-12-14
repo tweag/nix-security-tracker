@@ -20,7 +20,7 @@ from shared.models.nix_evaluation import (
 )
 from shared.models.package import PackageAttrpath
 from shared.models.snapshot import BranchAttribute, BranchAttributeChange
-from shared.package_clustering import cluster_packages
+from shared.package_clustering import ClusterResult, cluster_packages
 from shared.snapshot import BranchSnapshot, Outcome, update_branch_snapshot
 
 Kind = BranchAttributeChange.Kind
@@ -551,6 +551,48 @@ def test_snapshot_of_clustered_evaluation_has_description_and_homepage(
 
     foo = BranchAttribute.objects.get(attrpath="foo")
     assert (foo.description, foo.homepage) == ("Foo", "https://foo.org")
+
+
+def test_snapshot_clusters_the_evaluation(
+    branch: NixpkgsBranch,
+    evaluation: NixEvaluation,
+    make_attr: Callable[..., NixDerivation],
+) -> None:
+    """
+    The derivations of the evaluation a branch is at all have a package.
+    """
+    foo = make_attr(evaluation, "foo")
+
+    update_branch_snapshot(evaluation)
+
+    branch.refresh_from_db()
+    assert branch.current_evaluation == evaluation
+    assert PackageAttrpath.objects.get(attrpath="foo").package == (
+        foo.package_link.package
+    )
+
+
+def test_branch_stays_while_the_evaluation_is_clustered_elsewhere(
+    branch: NixpkgsBranch,
+    evaluation: NixEvaluation,
+    make_attr: Callable[..., NixDerivation],
+) -> None:
+    """
+    Clustering leaves out derivations that another transaction is clustering.
+    """
+    make_attr(evaluation, "foo")
+
+    with mock.patch("shared.snapshot.cluster_packages", return_value=ClusterResult()):
+        results = update_branch_snapshot(evaluation)
+
+    assert outcomes(results) == {"master": Outcome.SKIPPED_NOT_CLUSTERED}
+    assert not BranchAttribute.objects.exists()
+    branch.refresh_from_db()
+    assert branch.current_evaluation is None
+
+    assert outcomes(update_branch_snapshot(evaluation)) == {
+        "master": Outcome.INITIALISED
+    }
 
 
 def test_failed_evaluation_gets_no_snapshot(
