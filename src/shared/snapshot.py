@@ -18,6 +18,7 @@ from shared.models.nix_evaluation import (
     NixEvaluation,
     NixpkgsBranch,
 )
+from shared.models.package import Package, PackageDerivation
 from shared.models.snapshot import BranchAttribute, BranchAttributeChange
 
 logger = logging.getLogger(__name__)
@@ -192,9 +193,14 @@ def _collect(cursor: CursorWrapper, evaluation: NixEvaluation) -> int:
 
     Systems rarely disagree about an attribute.
     When they do, one derivation describes it: preferably one with metadata, then by `SYSTEM_PREFERENCE`.
+
+    Package clustering moves the description and homepage of a derivation to its package.
+    For a derivation that is clustered already, they are those of the package, which may come from another branch.
     """
     derivations = NixDerivation._meta.db_table
     metadata = NixDerivationMeta._meta.db_table
+    package_links = PackageDerivation._meta.db_table
+    packages = Package._meta.db_table
     # A transaction can take snapshots of several branches, and `ON COMMIT DROP` only happens at its end.
     cursor.execute("DROP TABLE IF EXISTS snapshot_new")
     cursor.execute(
@@ -221,8 +227,8 @@ def _collect(cursor: CursorWrapper, evaluation: NixEvaluation) -> int:
                 p.systems,
                 d.name,
                 {PNAME_SQL} AS pname,
-                m.description,
-                m.homepage,
+                coalesce(m.description, pkg.description) AS description,
+                coalesce(m.homepage, pkg.homepage) AS homepage,
                 {POSITION_SQL} AS position,
                 m.cpe_vendor,
                 m.cpe_product,
@@ -230,6 +236,8 @@ def _collect(cursor: CursorWrapper, evaluation: NixEvaluation) -> int:
             FROM per_attribute p
             JOIN {derivations} d ON d.id = p.representative
             LEFT JOIN {metadata} m ON m.id = d.metadata_id
+            LEFT JOIN {package_links} l ON l.derivation_id = d.id
+            LEFT JOIN {packages} pkg ON pkg.id = l.package_id
         )
         SELECT *,
             CASE WHEN pname = name THEN '' ELSE substr(name, char_length(pname) + 2) END AS version

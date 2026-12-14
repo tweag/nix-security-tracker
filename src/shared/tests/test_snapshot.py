@@ -20,6 +20,7 @@ from shared.models.nix_evaluation import (
 )
 from shared.models.package import PackageAttrpath
 from shared.models.snapshot import BranchAttribute, BranchAttributeChange
+from shared.package_clustering import cluster_packages
 from shared.snapshot import BranchSnapshot, Outcome, update_branch_snapshot
 
 Kind = BranchAttributeChange.Kind
@@ -518,6 +519,38 @@ def test_completed_evaluation_gets_snapshot(
     assert present() == {"foo": "1.0"}
     branch.refresh_from_db()
     assert branch.current_evaluation == evaluation
+
+
+def test_completed_evaluation_snapshot_has_description_and_homepage(
+    evaluation: NixEvaluation,
+    make_attr: Callable[..., NixDerivation],
+    complete: Callable[[NixEvaluation], None],
+) -> None:
+    """
+    Clustering, which also follows an evaluation completing, takes both away from the derivations.
+    """
+    make_attr(evaluation, "foo", description="Foo", homepage="https://foo.org")
+
+    complete(evaluation)
+
+    foo = BranchAttribute.objects.get(attrpath="foo")
+    assert (foo.description, foo.homepage) == ("Foo", "https://foo.org")
+
+
+def test_snapshot_of_clustered_evaluation_has_description_and_homepage(
+    evaluation: NixEvaluation,
+    make_attr: Callable[..., NixDerivation],
+) -> None:
+    """
+    An evaluation that gets its snapshot late, as on deployment, is clustered already.
+    """
+    make_attr(evaluation, "foo", description="Foo", homepage="https://foo.org")
+    cluster_packages(NixDerivation.objects.filter(parent_evaluation=evaluation))
+
+    update_branch_snapshot(evaluation)
+
+    foo = BranchAttribute.objects.get(attrpath="foo")
+    assert (foo.description, foo.homepage) == ("Foo", "https://foo.org")
 
 
 def test_failed_evaluation_gets_no_snapshot(
