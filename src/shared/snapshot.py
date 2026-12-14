@@ -69,8 +69,9 @@ def update_branch_snapshot(
     """
     Make `evaluation` the snapshot of each branch it is on, or of `branches`.
 
-    Each branch is updated in its own transaction, together with its `current_evaluation`.
+    Each branch is updated atomically, together with its `current_evaluation`.
     One that fails doesn't keep the others from being updated.
+    When this is called inside a transaction, as listeners are, the branches stay locked until that transaction ends.
     Doing it again changes nothing.
     """
     evaluation = NixEvaluation.objects.get(pk=evaluation.pk)
