@@ -63,6 +63,11 @@ def ensure_benchmark_evaluation() -> models.NixEvaluation:
             state=models.NixEvaluation.EvaluationState.COMPLETED,
         )
         evaluation.on_branches.add(release_branch)
+    # Matching only looks at the evaluation a branch is at.
+    # This one gets there without a snapshot, and without its derivations being clustered into packages.
+    models.NixpkgsBranch.objects.filter(pk=release_branch.pk).update(
+        current_evaluation=evaluation
+    )
     return evaluation
 
 

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
 from io import StringIO
 from typing import Any
 
@@ -17,6 +18,14 @@ from shared.models.linkage import (
 )
 from shared.models.nix_evaluation import NixDerivation, NixEvaluation
 from shared.models.package import Package
+
+
+@pytest.fixture
+def make_evaluation(
+    make_evaluation: Callable[..., NixEvaluation],
+) -> Callable[..., NixEvaluation]:
+    """Evaluations whose branch has yet to move to them, which `get_missing_cpes()` does"""
+    return partial(make_evaluation, move_branch=False)
 
 
 def get_missing_cpes() -> Any:

@@ -495,7 +495,12 @@ in
           # This is for the first deployment, new branches that start at a commit we already evaluated, and evaluations whose snapshot failed.
           nix-security-tracker-branch-snapshots = {
             description = "Web security tracker - catch up on branch snapshots";
+            # Matching only looks at the evaluation a branch is at, so branches need to be at one before it starts.
             wantedBy = [ "nix-security-tracker-workers.target" ];
+            before = [
+              "nix-security-tracker-worker.service"
+              "nix-security-tracker-worker-rematching.service"
+            ];
             after = [
               "network.target"
               "postgresql.service"

@@ -249,6 +249,20 @@ class NixEvaluationQuerySet(models.QuerySet):
             on_branches__channels__state__in=NixChannel.TRACKED_STATES,
         ).latest_per_branch()
 
+    def current_per_branch(self) -> "NixEvaluationQuerySet":
+        """
+        The evaluation each tracked branch is at, see `NixpkgsBranch.current_evaluation`.
+
+        That is `latest_completed_per_branch()`, once the branches have moved there.
+        A branch only moves to an evaluation whose derivations are clustered, so the derivations of these evaluations all have a package.
+        """
+        return self.filter(
+            pk__in=NixpkgsBranch.objects.filter(
+                channels__state__in=NixChannel.TRACKED_STATES,
+                current_evaluation__isnull=False,
+            ).values("current_evaluation")
+        )
+
 
 class NixEvaluation(TimeStampMixin):
     """
