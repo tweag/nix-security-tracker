@@ -1,6 +1,7 @@
 import logging
 import time
 from argparse import ArgumentParser
+from collections.abc import Iterable
 from itertools import batched
 from typing import Any
 
@@ -14,6 +15,9 @@ from shared.models.cached import CachedSuggestions
 from shared.models.linkage import CVEDerivationClusterProposal
 
 logger = logging.getLogger(__name__)
+
+# The suggestions of a chunk stay locked until all of them are cached, and requests that write to one of them wait that long.
+CHUNK_SIZE = 100
 
 
 class Command(BaseCommand):
@@ -60,19 +64,34 @@ class Command(BaseCommand):
 
         count = 0
         failures = 0
+        slowest_chunk = 0.0
         start = time.time()
-        for chunk in batched(proposals, 500):
+
+        def cache_one_by_one(
+            suggestions: Iterable[CVEDerivationClusterProposal],
+        ) -> None:
+            nonlocal count, failures
+            for suggestion in suggestions:
+                try:
+                    cache_suggestion(suggestion)
+                    count += 1
+                except Exception:
+                    logger.exception(f"Failed to cache suggestion {suggestion.pk}")
+                    failures += 1
+
+        # Suggestions locked by someone else while their chunk was cached.
+        locked: list[CVEDerivationClusterProposal] = []
+        for chunk in batched(proposals, CHUNK_SIZE):
+            chunk_start = time.time()
             try:
-                cache_suggestions(chunk)
-                count += len(chunk)
+                left_out = cache_suggestions(chunk, skip_locked=True)
+                locked += left_out
+                count += len(chunk) - len(left_out)
             except Exception:
-                for suggestion in chunk:
-                    try:
-                        cache_suggestion(suggestion)
-                        count += 1
-                    except Exception:
-                        logger.exception(f"Failed to cache suggestion {suggestion.pk}")
-                        failures += 1
+                cache_one_by_one(chunk)
+            slowest_chunk = max(slowest_chunk, time.time() - chunk_start)
+        # Waiting is safe here, since this holds no other suggestion lock meanwhile.
+        cache_one_by_one(locked)
         duration = time.time() - start
 
         registry = CollectorRegistry()
@@ -86,6 +105,11 @@ class Command(BaseCommand):
             "Suggestions regenerated in last run",
             registry=registry,
         ).set(float(count))
+        Gauge(
+            "sectracker_cache_regeneration_slowest_chunk_seconds",
+            "Duration of the slowest chunk in last run",
+            registry=registry,
+        ).set(slowest_chunk)
         Gauge(
             "sectracker_cache_regeneration_failures",
             "Suggestions that could not be cached in last run",

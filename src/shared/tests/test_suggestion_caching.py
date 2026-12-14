@@ -1,11 +1,14 @@
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.test.utils import CaptureQueriesContext
 
+from shared import package_clustering
 from shared.cache_suggestions import (
     cache_suggestion,
     cache_suggestions,
@@ -29,7 +32,7 @@ from shared.models.nix_evaluation import (
     NixpkgsBranch,
 )
 from shared.models.package import Package
-from shared.package_clustering import cluster_packages
+from shared.package_clustering import ClusterResult, cluster_packages
 
 
 # The Pydantic class for the cached value gives us some assurance about the shape of the data, but ultimately we probabyly want property tests here.
@@ -428,6 +431,78 @@ def test_suggestions_are_locked_while_caching(
         assert not lockable_elsewhere(suggestion)
 
     assert lockable_elsewhere(suggestion)
+
+
+@contextmanager
+def locked_elsewhere(suggestion: CVEDerivationClusterProposal) -> Iterator[None]:
+    """
+    Hold the row lock of this suggestion in another transaction.
+    """
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        try:
+            with transaction.atomic():
+                list(
+                    CVEDerivationClusterProposal.objects.select_for_update().filter(
+                        pk=suggestion.pk
+                    )
+                )
+                locked.set()
+                release.wait(timeout=30)
+        finally:
+            locked.set()
+            close_old_connections()
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    locked.wait()
+    try:
+        yield
+    finally:
+        release.set()
+        thread.join()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_caching_leaves_out_suggestions_locked_elsewhere(
+    make_container: Callable[..., Container],
+    make_suggestion: Callable[..., CVEDerivationClusterProposal],
+) -> None:
+    """
+    Caching many suggestions doesn't wait for the ones somebody else is writing to.
+    """
+    busy = make_suggestion(container=make_container(cve_id="CVE-2025-0001"))
+    free = make_suggestion(container=make_container(cve_id="CVE-2025-0002"))
+
+    with locked_elsewhere(busy):
+        left_out = cache_suggestions([busy, free], skip_locked=True)
+
+    assert left_out == [busy]
+    assert CachedSuggestions.objects.filter(proposal=free).exists()
+    assert not CachedSuggestions.objects.filter(proposal=busy).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_suggestions_are_not_locked_while_clustering(
+    suggestion: CVEDerivationClusterProposal,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Clustering keeps its locks for the rest of the transaction, so it must not run while the suggestions are locked.
+    """
+    lockable_while_clustering: list[bool] = []
+
+    def observe(derivations: Any, **kwargs: Any) -> ClusterResult:
+        lockable_while_clustering.append(lockable_elsewhere(suggestion))
+        return cluster_packages(derivations, **kwargs)
+
+    monkeypatch.setattr(package_clustering, "cluster_packages", observe)
+
+    cache_suggestion(suggestion)
+
+    assert lockable_while_clustering == [True]
 
 
 def test_caching_queries_do_not_grow_with_derivations(

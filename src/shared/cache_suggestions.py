@@ -316,25 +316,51 @@ class SuggestionLock:
 @contextmanager
 def lock_suggestions(
     suggestions: Sequence[CVEDerivationClusterProposal],
+    skip_locked: bool = False,
 ) -> Iterator[SuggestionLock]:
     """
     Hold the row locks of these suggestions until the end of the transaction.
     Nobody else can write their cache entries meanwhile, not even entries that don't exist yet.
-    Rows are locked in primary key order, so concurrent writers can't deadlock on each other.
+
+    This waits for suggestions locked elsewhere, unless `skip_locked`: then those are left out of the lock.
+    Lock many suggestions at once only with `skip_locked`.
+    Other transactions lock suggestions one by one in no particular order, so waiting for them while holding locks can deadlock.
     """
     pks = sorted({s.pk for s in suggestions})
     with transaction.atomic():
-        list(
-            CVEDerivationClusterProposal.objects.select_for_update()
+        locked = list(
+            CVEDerivationClusterProposal.objects.select_for_update(
+                skip_locked=skip_locked
+            )
             .filter(pk__in=pks)
             .order_by("pk")
             .values_list("pk", flat=True)
         )
-        yield SuggestionLock(frozenset(pks))
+        yield SuggestionLock(frozenset(locked))
 
 
-def cache_suggestions(suggestions: Sequence[CVEDerivationClusterProposal]) -> None:
-    with lock_suggestions(suggestions) as lock:
+def cache_suggestions(
+    suggestions: Sequence[CVEDerivationClusterProposal],
+    skip_locked: bool = False,
+) -> list[CVEDerivationClusterProposal]:
+    """
+    Write the cache entries of these suggestions.
+    Returns the suggestions left out because they are locked elsewhere, which only happens with `skip_locked`, or because they are gone.
+    """
+    from shared.package_clustering import cluster_packages
+
+    # Cluster derivations not yet linked to a package, so their attributes can be grouped by package.
+    # Most of the time this is a cheap noop, since clustering happens on evaluation and on linkage.
+    # Not under the suggestion locks: clustering takes locks of its own, which it would then keep for as long as the suggestions stay locked.
+    cluster_packages(
+        NixDerivation.objects.filter(
+            cve_links_proposals__in=suggestions, package_link__isnull=True
+        )
+    )
+
+    with lock_suggestions(suggestions, skip_locked=skip_locked) as lock:
+        left_out = [s for s in suggestions if s.pk not in lock.pks]
+        suggestions = [s for s in suggestions if s.pk in lock.pks]
         cve_pks = {s.cve_id for s in suggestions}
         cve_ids = dict(
             CveRecord.objects.filter(pk__in=cve_pks).values_list("pk", "cve_id")
@@ -363,15 +389,6 @@ def cache_suggestions(suggestions: Sequence[CVEDerivationClusterProposal]) -> No
         ):
             containers[container.cve_id].append(container)
 
-        from shared.package_clustering import cluster_packages
-
-        # Cluster derivations not yet linked to a package, so their attributes can be grouped by package.
-        # Most of the time this is a cheap noop, since clustering happens on evaluation and on linkage.
-        cluster_packages(
-            NixDerivation.objects.filter(
-                cve_links_proposals__in=suggestions, package_link__isnull=True
-            )
-        )
         derivations = linked_derivations(suggestions)
 
         package_overlays: dict[int, list[PackageOverlay]] = defaultdict(list)
@@ -426,6 +443,8 @@ def cache_suggestions(suggestions: Sequence[CVEDerivationClusterProposal]) -> No
             logger.info(
                 "CVE '%s' suggestion cached for the first time", c.payload["cve_id"]
             )
+
+    return left_out
 
 
 def build_cached_suggestion(
