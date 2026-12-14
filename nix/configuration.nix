@@ -495,6 +495,7 @@ in
           # This is for the first deployment, new branches that start at a commit we already evaluated, and evaluations whose snapshot failed.
           nix-security-tracker-branch-snapshots = {
             description = "Web security tracker - catch up on branch snapshots";
+            wantedBy = [ "nix-security-tracker-workers.target" ];
             after = [
               "network.target"
               "postgresql.service"
