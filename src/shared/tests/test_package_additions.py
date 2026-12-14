@@ -27,6 +27,11 @@ from shared.models.nix_evaluation import (
 from shared.package_clustering import cluster_packages
 
 
+def cluster(evaluation: NixEvaluation) -> None:
+    """A branch only moves to an evaluation whose derivations are clustered into packages."""
+    cluster_packages(NixDerivation.objects.filter(parent_evaluation=evaluation))
+
+
 @pytest.fixture
 def extra_maintainer(make_maintainer: Callable[..., NixMaintainer]) -> NixMaintainer:
     return make_maintainer(github_id=999, github="extra-maintainer")
@@ -390,6 +395,7 @@ def test_refresh_relinks_added_package_from_latest_evaluation(
     evaluation = make_evaluation()
     make_drv(pname=drv.attribute, evaluation=evaluation)
     newer = make_drv(pname="extra", version="2.0", evaluation=evaluation)
+    cluster(evaluation)
 
     refresh_suggestion_derivation_links(cached_suggestion)
 
@@ -410,7 +416,9 @@ def test_added_package_hidden_while_not_in_any_channel(
     cached_suggestion.add_packages([extra_drv.attribute])
 
     # The attribute disappears from Nixpkgs.
-    make_drv(pname=drv.attribute, evaluation=make_evaluation())
+    evaluation = make_evaluation()
+    make_drv(pname=drv.attribute, evaluation=evaluation)
+    cluster(evaluation)
     refresh_suggestion_derivation_links(cached_suggestion)
     cache_suggestion(cached_suggestion)
     cached_suggestion.refresh_from_db()
@@ -424,6 +432,7 @@ def test_added_package_hidden_while_not_in_any_channel(
     evaluation = make_evaluation()
     make_drv(pname=drv.attribute, evaluation=evaluation)
     make_drv(pname="extra", evaluation=evaluation)
+    cluster(evaluation)
     refresh_suggestion_derivation_links(cached_suggestion)
     cache_suggestion(cached_suggestion)
     cached_suggestion.refresh_from_db()
@@ -466,6 +475,7 @@ def test_matched_and_added_package_shows_all_linked_branches(
         channel_branch="nixos-25.11", release_branch=make_branch("release-25.11")
     )
     on_stable = make_drv(pname="extra", evaluation=make_evaluation(channel=stable))
+    cluster(on_stable.parent_evaluation)
     cached_suggestion.add_packages([extra_drv.attribute])
 
     matcher_finds(cached_suggestion, extra_drv)

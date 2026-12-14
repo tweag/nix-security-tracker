@@ -741,11 +741,14 @@ def test_package_links_populated_alongside_drv_links(
     assert link.provenance_flags == ProvenanceFlags.PACKAGE_NAME_MATCH
 
 
-def test_unclustered_drv_gets_auto_clustered_for_package_links(
+def test_drv_without_package_gets_no_package_link(
     make_container: Callable[..., Container],
     make_drv: Callable[..., NixDerivation],
 ) -> None:
-    """Matching derivations not yet assigned to a package are auto-clustered on the fly."""
+    """
+    Matching doesn't cluster: that happens before a branch moves to an evaluation.
+    A branch that was put at an evaluation without that, as for imported training data, still gets matches.
+    """
     make_drv(pname="foo")
     container = make_container(package_name="foo")
 
@@ -754,7 +757,8 @@ def test_unclustered_drv_gets_auto_clustered_for_package_links(
     proposal = CVEDerivationClusterProposal.objects.get(cve=container.cve)
     assert proposal.status == CVEDerivationClusterProposal.Status.PENDING
     assert DerivationClusterProposalLink.objects.filter(proposal=proposal).count() == 1
-    assert PackageClusterProposalLink.objects.filter(proposal=proposal).count() == 1
+    assert not PackageClusterProposalLink.objects.filter(proposal=proposal).exists()
+    assert not Package.objects.exists()
 
 
 def test_multiple_drvs_same_package_produce_one_package_link(

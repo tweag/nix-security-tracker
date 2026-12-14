@@ -33,7 +33,6 @@ from shared.models.linkage import (
     ProvenanceFlags,
 )
 from shared.models.nix_evaluation import NixDerivation, NixEvaluation
-from shared.package_clustering import cluster_packages
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +161,10 @@ def build_package_links(
 ) -> list[PackageClusterProposalLink]:
     package_flags: dict[int, int] = {}
     for drv in derivations:
+        # Matches are derivations of evaluations a branch is at, which all have a package.
+        # A branch can be put at an evaluation without clustering it though, as for imported training data.
+        if not hasattr(drv, "package_link"):
+            continue
         pkg_id = drv.package_link.package_id
         flags = (
             getattr(drv, "package_match", 0)
@@ -184,11 +187,6 @@ def build_links(
     proposal: CVEDerivationClusterProposal,
     derivations: models.QuerySet,
 ) -> None:
-    # Force-cluster just this batch to avoid race condition with bulk clustering not having caught these derivations yet.
-    # Most of the time this should be a cheap noop since bulk clustering is doing most of the work.
-    # By construction we get the latest derivations here, so update packages.
-    cluster_packages(derivations, update_packages=True)
-
     drv_links = build_derivation_links(proposal, derivations)
     DerivationClusterProposalLink.objects.bulk_create(drv_links)
 
@@ -438,7 +436,7 @@ def refresh_suggestion_derivation_links(
                 ).values_list("attribute", flat=True)
             )
             if available:
-                # Being clustered concurrently, so they show as unavailable until the next refresh.
+                # Their derivations have no package, so they show as unavailable.
                 logger.warning(
                     "Added packages of suggestion %d are in a tracked channel but got no links: %s",
                     suggestion.pk,

@@ -305,12 +305,12 @@ def test_cache_attribute_package_groups(
     assert suggestion.cached.payload["attribute_package_groups"] == expected
 
 
-def test_cache_clusters_unlinked_derivations(
+def test_cache_leaves_derivations_without_package_out_of_package_groups(
     cve: Container,
     drv: NixDerivation,
 ) -> None:
     """
-    Caching clusters derivations not yet linked to a package, so they are grouped by package.
+    Caching doesn't cluster: that happens before a branch moves to an evaluation.
     """
     suggestion = CVEDerivationClusterProposal.objects.create(cve=cve.cve)
     DerivationClusterProposalLink.objects.create(
@@ -321,17 +321,9 @@ def test_cache_clusters_unlinked_derivations(
 
     cache_suggestion(suggestion)
 
-    package = Package.objects.get()
+    assert not Package.objects.exists()
     cached = CachedSuggestions.objects.get(proposal=suggestion)
-    assert cached.payload["attribute_package_groups"] == [
-        {
-            "package_id": package.pk,
-            "name": package.name,
-            "homepage": package.homepage,
-            "description": package.description,
-            "attributes": [drv.attribute],
-        }
-    ]
+    assert cached.payload["attribute_package_groups"] == []
 
 
 def test_cache_maintainer_of_several_packages_appears_once(

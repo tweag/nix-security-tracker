@@ -247,7 +247,8 @@ def grouped_attributes(
     """
     The attributes of these derivations, grouped by package.
     """
-    # Clustering skips derivations another transaction is clustering at the same time.
+    # Links are made to derivations of evaluations a branch is at, which all have a package.
+    # Other derivations may have none, such as those of imported training data.
     return group_attributes_by_package(
         [d for d in derivations if hasattr(d, "package_link")]
     )
@@ -341,12 +342,6 @@ def cache_suggestion(suggestion: CVEDerivationClusterProposal) -> None:
         affected_products[package_name].cpes.update(
             cpe.name for cpe in affected_product.cpes.all()
         )
-
-    from shared.package_clustering import cluster_packages
-
-    # Cluster derivations not yet linked to a package, so their attributes can be grouped by package.
-    # Most of the time this is a cheap noop, since clustering happens on evaluation and on linkage.
-    cluster_packages(suggestion.derivations.filter(package_link__isnull=True))
 
     derivations = linked_derivations(suggestion)
 

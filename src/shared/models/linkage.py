@@ -25,7 +25,6 @@ from shared.models.nix_evaluation import (
     TimeStampMixin,
 )
 from shared.models.package import Package
-from shared.package_clustering import cluster_packages
 
 
 class Overlay(models.Model):
@@ -598,9 +597,7 @@ class CVEDerivationClusterProposal(TimeStampMixin):
             parent_evaluation__in=NixEvaluation.objects.current_per_branch(),
             metadata__isnull=False,
         )
-        cluster_packages(candidates, update_packages=True)
-        # Clustering skips derivations another transaction is clustering at the same time.
-        # Read once, so concurrent clustering can't change the result halfway through.
+        # The derivations of an evaluation a branch is at all have a package, unless the branch was put there without clustering, as for imported training data.
         derivations = dict(
             candidates.filter(package_link__isnull=False).values_list("pk", "attribute")
         )
